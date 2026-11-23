@@ -73,6 +73,10 @@ claude plugin install context-relay@tednaleid
 claude plugin update context-relay@tednaleid
 ```
 
+### renovate-sweep
+
+One report of what Renovate wants across your GitHub repos, and a skill that works through it: triage each PR, verify it from a clean install, fix what a dependency update broke, and merge only the PRs you name. Ships a read-only `renovate_sweep.py` script, plus references on Renovate and Mend gotchas and on adding Renovate to a repo.
+
 ## Repo layout
 
 - `plugins/<name>/`: one directory per plugin, each with `.claude-plugin/plugin.json`, `skills/`, and (optionally) `agents/`
