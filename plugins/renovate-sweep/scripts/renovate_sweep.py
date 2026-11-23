@@ -7,10 +7,15 @@
 # ABOUTME: Read-only sweep of Renovate state across GitHub repos: open PRs with CI status,
 # ABOUTME: dashboard items awaiting action, config errors, and default-branch-only workflows
 
+import argparse
 import fnmatch
+import json
 import re
 import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -157,3 +162,216 @@ def find_checkouts(search_dir: Path) -> dict[str, Path]:
         if repo:
             found.setdefault(repo, child)
     return found
+
+
+CONFIG_FILES = {"renovate.json", "renovate.json5", ".renovaterc", ".renovaterc.json"}
+DASHBOARD_TITLE = "Dependency Dashboard"
+SILENT_HINT = "No Renovate activity. Check that Silent mode is off in the Mend portal."
+PR_FIELDS = "number,title,headRefName,files,mergeable,statusCheckRollup"
+RUN_FIELDS = "workflowName,conclusion,status,createdAt"
+
+
+class GhError(Exception):
+    """A gh command exited non-zero; the message is its error output."""
+
+
+def gh(*args: str) -> str:
+    try:
+        result = subprocess.run(["gh", *args], capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        raise GhError("gh not found on PATH") from None
+    if result.returncode != 0:
+        lines = result.stderr.strip().splitlines()
+        raise GhError(lines[-1] if lines else f"gh exited {result.returncode}")
+    return result.stdout
+
+
+def gh_json(*args: str) -> Any:
+    return json.loads(gh(*args))
+
+
+def default_branch_of(repo: str) -> str:
+    return gh_json("repo", "view", repo, "--json", "defaultBranchRef")["defaultBranchRef"]["name"]
+
+
+def _has_renovate_config(repo: str, branch: str) -> bool:
+    try:
+        root = gh_json("api", f"repos/{repo}/git/trees/{branch}")["tree"]
+    except GhError:
+        return False
+    if any(entry["path"] in CONFIG_FILES for entry in root):
+        return True
+    dot_github = next((entry for entry in root if entry["path"] == ".github"), None)
+    if dot_github is None:
+        return False
+    try:
+        sub = gh_json("api", f"repos/{repo}/git/trees/{dot_github['sha']}")["tree"]
+    except GhError:
+        return False
+    return any(entry["path"] == "renovate.json" for entry in sub)
+
+
+def discover_repos() -> list[tuple[str, str]]:
+    """The user's own active repos that carry a Renovate config, with their default branch."""
+    listed = gh_json("repo", "list", "--source", "--no-archived", "--limit", "300",
+                     "--json", "nameWithOwner,defaultBranchRef")
+    candidates = [(repo["nameWithOwner"], repo["defaultBranchRef"]["name"])
+                  for repo in listed if repo.get("defaultBranchRef")]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        keep = list(pool.map(lambda pair: _has_renovate_config(*pair), candidates))
+    return sorted(pair for pair, wanted in zip(candidates, keep) if wanted)
+
+
+def _workflow_texts(repo: str, branch: str) -> dict[str, str]:
+    try:
+        entries = gh_json("api", f"repos/{repo}/contents/.github/workflows?ref={branch}")
+    except GhError:
+        return {}
+    texts = {}
+    for entry in entries:
+        name = entry["name"]
+        if name.endswith((".yml", ".yaml")):
+            texts[name] = gh("api", f"repos/{repo}/contents/.github/workflows/{name}?ref={branch}",
+                             "-H", "Accept: application/vnd.github.raw")
+    return texts
+
+
+def gather_repo(repo: str, default_branch: str) -> dict:
+    """Everything build_repo_report needs for one repo, fetched through gh."""
+    prs = gh_json("pr", "list", "-R", repo, "--author", "app/renovate", "--state", "open",
+                  "--limit", "50", "--json", PR_FIELDS)
+    for pr in prs:
+        compare = gh_json("api", f"repos/{repo}/compare/{default_branch}...{pr['headRefName']}")
+        pr["behind_by"] = compare["behind_by"]
+    issues = [issue for issue in gh_json(
+        "api", f"repos/{repo}/issues?state=open&creator=renovate%5Bbot%5D&per_page=50")
+        if "pull_request" not in issue]
+    runs = gh_json("run", "list", "-R", repo, "--branch", default_branch, "--limit", "10",
+                   "--json", RUN_FIELDS)
+    return {"prs": prs, "issues": issues, "default_runs": runs,
+            "workflows": _workflow_texts(repo, default_branch)}
+
+
+def _default_ci(runs: list[dict]) -> str:
+    """One state for the default branch, from the newest run of each workflow."""
+    latest: dict[str, dict] = {}
+    for run in runs:
+        seen = latest.get(run["workflowName"])
+        if seen is None or run["createdAt"] > seen["createdAt"]:
+            latest[run["workflowName"]] = run
+    if not latest:
+        return "none"
+    results = [(run.get("conclusion") or "").upper() for run in latest.values()]
+    if any(result in FAILING for result in results):
+        return "fail"
+    if all(result in PASSING for result in results):
+        return "pass"
+    return "pending"
+
+
+def build_repo_report(repo: str, default_branch: str, raw: dict, checkout: Path | None) -> dict:
+    prs = [{
+        "number": pr["number"],
+        "title": pr["title"],
+        "kind": classify_pr(pr["title"], pr["headRefName"]),
+        "files": [changed["path"] for changed in pr.get("files") or []],
+        "mergeable": pr.get("mergeable"),
+        "up_to_date": pr.get("behind_by") == 0,
+        "checks": summarize_checks(pr.get("statusCheckRollup") or []),
+    } for pr in raw["prs"]]
+    dashboards = [issue for issue in raw["issues"] if DASHBOARD_TITLE in issue["title"]]
+    config_errors = [issue["title"] for issue in raw["issues"] if DASHBOARD_TITLE not in issue["title"]]
+    items = parse_dashboard(dashboards[0].get("body") or "") if dashboards else parse_dashboard("")
+    quiet = not prs and not dashboards and not config_errors
+    return {
+        "repo": repo,
+        "checkout": str(checkout) if checkout else None,
+        "default_branch": default_branch,
+        "default_ci": _default_ci(raw["default_runs"]),
+        "push_only_workflows": push_only_workflows(raw["workflows"], default_branch),
+        "prs": prs,
+        "pending_approval": items["pending_approval"],
+        "awaiting_schedule": items["awaiting_schedule"],
+        "config_errors": config_errors,
+        "note": SILENT_HINT if quiet else "",
+    }
+
+
+def sweep(repos: list[str] | None, search_dir: Path) -> list[dict]:
+    """One report per repo. A repo gh cannot read yields an error row and the sweep goes on."""
+    checkouts = find_checkouts(search_dir)
+    targets: list[tuple[str, str | None]] = (
+        list(discover_repos()) if repos is None else [(repo, None) for repo in repos])
+
+    def report(target: tuple[str, str | None]) -> dict:
+        repo, branch = target
+        try:
+            branch = branch or default_branch_of(repo)
+            raw = gather_repo(repo, branch)
+        except GhError as error:
+            return {"repo": repo, "error": str(error)}
+        return build_repo_report(repo, branch, raw, checkouts.get(repo.lower()))
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return list(pool.map(report, targets))
+
+
+def render_table(reports: list[dict]) -> str:
+    lines = []
+    for report in reports:
+        if "error" in report:
+            lines += [report["repo"], f"  error: {report['error']}", ""]
+            continue
+        where = report["checkout"] or "no local checkout"
+        lines.append(f"{report['repo']}  ({report['default_branch']} CI: {report['default_ci']}, {where})")
+        for pr in report["prs"]:
+            checks = pr["checks"]["state"]
+            if pr["checks"]["failed"]:
+                checks += f" ({', '.join(pr['checks']['failed'])})"
+            stale = "" if pr["up_to_date"] else "  [behind default branch]"
+            lines.append(f"  #{pr['number']:<4} {pr['kind']:<10} {checks:<24} {pr['title']}{stale}")
+        if not report["prs"]:
+            lines.append("  no open Renovate PRs")
+        for label, key in (("pending approval", "pending_approval"), ("awaiting schedule", "awaiting_schedule")):
+            if report[key]:
+                lines.append(f"  {label}: {len(report[key])}")
+                lines += [f"    - {title}" for title in report[key]]
+        for title in report["config_errors"]:
+            lines.append(f"  config error issue: {title}")
+        if report["push_only_workflows"]:
+            lines.append(f"  not covered by PR checks: {', '.join(report['push_only_workflows'])}")
+        if report["note"]:
+            lines.append(f"  note: {report['note']}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _default_search_dir() -> Path:
+    result = subprocess.run(["git", "rev-parse", "--show-toplevel"],
+                            capture_output=True, text=True, check=False)
+    if result.returncode == 0:
+        return Path(result.stdout.strip()).parent
+    return Path.cwd()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Report Renovate state across GitHub repos. Read-only.")
+    parser.add_argument("--repo", action="append", metavar="OWNER/NAME",
+                        help="limit the sweep to this repo (repeatable); default is every repo of yours with a Renovate config")
+    parser.add_argument("--json", action="store_true", help="print JSON instead of a table")
+    parser.add_argument("--dir", type=Path, metavar="PATH",
+                        help="directory holding local checkouts; default is the parent of the current repo")
+    parser.add_argument("--version", action="version", version=f"renovate-sweep {VERSION}")
+    args = parser.parse_args(argv)
+    try:
+        reports = sweep(args.repo, args.dir or _default_search_dir())
+    except GhError as error:
+        print(f"renovate-sweep: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(reports, indent=2) if args.json else render_table(reports))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
