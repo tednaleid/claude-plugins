@@ -1,0 +1,16 @@
+{
+  "name": "renovate-sweep",
+  "version": "0.1.0",
+  "description": "Sweep Renovate pull requests across your GitHub repos: one table of open PRs, CI status, and pending approvals, then triage, verify from a clean install, fix breakages, and merge only the PRs you name.",
+  "author": {
+    "name": "Ted Naleid"
+  },
+  "keywords": [
+    "renovate",
+    "dependencies",
+    "pr",
+    "github",
+    "ci",
+    "maintenance"
+  ]
+}

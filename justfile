@@ -131,12 +131,12 @@ retag plugin version:
 
 # Run python script tests (fast, no browser)
 test:
-    uv run --python 3.12 --with pytest --with markdown-it-py pytest tests --ignore=tests/ui -q
+    uv run --python 3.12 --with pytest --with markdown-it-py --with pyyaml pytest tests --ignore=tests/ui -q
 
 # Run browser UI tests for review-branch. One-time setup:
 #   uv run --with pytest-playwright playwright install chromium
 test-ui:
-    uv run --python 3.12 --with pytest --with pytest-playwright --with markdown-it-py pytest tests/ui -q
+    uv run --python 3.12 --with pytest --with pytest-playwright --with markdown-it-py --with pyyaml pytest tests/ui -q
 
 # Run the fast suite and the browser UI suite
 test-all: test test-ui
@@ -145,4 +145,4 @@ test-all: test test-ui
 typecheck:
     # An inherited VIRTUAL_ENV outranks the environment uvx builds, so ty resolves
     # imports against that site-packages instead and markdown-it-py reads as missing.
-    env -u VIRTUAL_ENV uvx --with markdown-it-py ty check
+    env -u VIRTUAL_ENV uvx --with markdown-it-py --with pyyaml ty check

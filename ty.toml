@@ -7,6 +7,7 @@
 extra-paths = [
   "plugins/worktree/scripts",
   "plugins/review-branch/scripts",
+  "plugins/renovate-sweep/scripts",
 ]
 
 # Type-check the shipped scripts only. The test suite is validated by running it
