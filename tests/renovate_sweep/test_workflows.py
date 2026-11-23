@@ -18,6 +18,11 @@ def test_push_only_workflows():
     assert push_only_workflows(files, "main") == ["bare.yml", "deploy.yml"]
 
 
+def test_push_only_workflows_tolerates_non_string_branch_patterns():
+    assert push_only_workflows({"a.yml": "on:\n  push:\n    branches: [1.0, main]\n"}, "main") == ["a.yml"]
+    assert push_only_workflows({"a.yml": "on: [push, {pull_request: {branches: [main]}}]\n"}, "main") == []
+
+
 def test_normalize_remote():
     assert normalize_remote("git@github.com:TedNaleid/Quoth.git") == "tednaleid/quoth"
     assert normalize_remote("https://github.com/tednaleid/quoth") == "tednaleid/quoth"

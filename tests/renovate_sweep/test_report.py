@@ -23,9 +23,18 @@ def test_pr_fields():
     r = build_repo_report("o/a", "main", raw(prs=[pr], issues=[dash]), None)
     assert r["prs"] == [{"number": 6, "title": "deps: lock file maintenance", "kind": "lock-file",
                          "files": ["bun.lock"], "mergeable": "MERGEABLE", "up_to_date": False,
-                         "checks": {"state": "fail", "failed": ["check"]}}]
+                         "edited": False, "checks": {"state": "fail", "failed": ["check"]}}]
     assert r["pending_approval"] == ["Update x to v2"]
     assert r["note"] == ""
+
+
+def test_pr_edited_by_someone_else_is_marked():
+    pr = {"number": 7, "title": "deps: lock file maintenance", "headRefName": "renovate/lock-file-maintenance",
+          "files": [], "mergeable": "MERGEABLE", "behind_by": 0, "statusCheckRollup": []}
+    dash = {"title": "Dependency Dashboard", "body": "## PR Edited (Blocked)\n - [ ] <!-- rebase-branch=renovate/lock-file-maintenance -->[deps: lock file maintenance](../pull/7)\n"}
+    r = build_repo_report("o/a", "main", raw(prs=[pr], issues=[dash]), None)
+    assert r["prs"][0]["edited"] is True
+    assert "edited" in render_table([r])
 
 
 def test_config_error_issue_is_reported():
@@ -62,6 +71,19 @@ def test_sweep_continues_after_gh_error(monkeypatch, tmp_path):
     monkeypatch.setattr(renovate_sweep, "default_branch_of", lambda repo: "main")
     reports = sweep(["o/bad", "o/good"], tmp_path)
     assert reports[0] == {"repo": "o/bad", "error": "HTTP 403"}
+    assert reports[1]["repo"] == "o/good"
+
+
+def test_sweep_turns_an_unexpected_exception_into_an_error_row(monkeypatch, tmp_path):
+    def fake_gather(repo, default_branch):
+        if repo == "o/odd":
+            return {"prs": [{"number": 1}], "issues": [], "default_runs": [], "workflows": {}}
+        return raw()
+
+    monkeypatch.setattr(renovate_sweep, "gather_repo", fake_gather)
+    monkeypatch.setattr(renovate_sweep, "default_branch_of", lambda repo: "main")
+    reports = sweep(["o/odd", "o/good"], tmp_path)
+    assert reports[0]["repo"] == "o/odd" and "KeyError" in reports[0]["error"]
     assert reports[1]["repo"] == "o/good"
 
 

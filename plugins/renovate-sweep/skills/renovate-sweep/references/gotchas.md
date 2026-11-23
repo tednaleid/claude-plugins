@@ -75,6 +75,13 @@ then treats the branch as the user's.
 merged. For a fix that also works with the old dependencies, commit to the
 default branch and let Renovate rebase.
 
+**It can outlive the merge.** If the edited branch is not deleted when its PR
+merges, Renovate reuses the branch for the next PR of the same kind, with the
+extra commits still on it. That PR is then listed under "PR Edited (Blocked)"
+on the dashboard and the sweep marks it `edited`. Delete the branch after
+merging an edited PR, or tick the PR's box in that dashboard section so
+Renovate discards the commits and starts over.
+
 ## 0.x updates arrive in the "non-major" group and break the build
 
 **Behavior:** a grouped non-major PR fails with removed or renamed APIs.

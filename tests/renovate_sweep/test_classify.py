@@ -22,6 +22,19 @@ def test_summarize_checks_newer_run_wins():
     rollup = [{"name": "check", "conclusion": "FAILURE", "startedAt": "2026-11-23T15:00:00Z"},
               {"name": "check", "conclusion": "SUCCESS", "startedAt": "2026-11-23T16:00:00Z"}]
     assert summarize_checks(rollup) == {"state": "pass", "failed": []}
+    assert summarize_checks(list(reversed(rollup))) == {"state": "pass", "failed": []}
+
+
+def test_summarize_checks_newer_run_in_progress_is_pending():
+    rollup = [{"name": "check", "status": "IN_PROGRESS", "conclusion": "", "startedAt": "2026-11-23T16:00:00Z"},
+              {"name": "check", "conclusion": "FAILURE", "startedAt": "2026-11-23T15:00:00Z"}]
+    assert summarize_checks(rollup) == {"state": "pending", "failed": []}
+
+
+def test_summarize_checks_same_job_name_in_two_workflows():
+    rollup = [{"name": "build", "workflowName": "CI", "conclusion": "FAILURE", "startedAt": "2026-11-23T15:00:00Z"},
+              {"name": "build", "workflowName": "Docs", "conclusion": "SUCCESS", "startedAt": "2026-11-23T16:00:00Z"}]
+    assert summarize_checks(rollup) == {"state": "fail", "failed": ["build"]}
 
 
 def test_summarize_checks_states():
@@ -43,5 +56,15 @@ def test_parse_dashboard():
     assert parse_dashboard(body) == {
         "pending_approval": ["chore: update dependency typescript to v7"],
         "awaiting_schedule": ["chore: update non-major dependencies (`wxt`)"],
+        "edited_prs": [],
     }
-    assert parse_dashboard("") == {"pending_approval": [], "awaiting_schedule": []}
+    assert parse_dashboard("") == {"pending_approval": [], "awaiting_schedule": [], "edited_prs": []}
+
+
+def test_parse_dashboard_edited_prs():
+    body = """## PR Edited (Blocked)
+The following updates have been manually edited so Renovate will no longer make changes.
+ - [ ] <!-- rebase-branch=renovate/lock-file-maintenance -->[deps: lock file maintenance](../pull/7)
+## Detected Dependencies
+"""
+    assert parse_dashboard(body)["edited_prs"] == [7]

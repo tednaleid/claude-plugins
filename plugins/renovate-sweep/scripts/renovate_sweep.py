@@ -30,6 +30,8 @@ DASHBOARD_SECTIONS = {
     "awaiting schedule": "awaiting_schedule",
 }
 DASHBOARD_ITEM = re.compile(r"^\s*- \[[ x]\] <!-- (approve|unschedule)-branch=\S+ -->(.+)$")
+EDITED_SECTION = "pr edited (blocked)"
+EDITED_ITEM = re.compile(r"^\s*- \[[ x]\] <!-- rebase-branch=\S+ -->.*\(\.\./pull/(\d+)\)")
 
 
 def classify_pr(title: str, branch: str) -> str:
@@ -59,22 +61,24 @@ def _check_result(check: dict) -> str:
 def summarize_checks(rollup: list[dict]) -> dict:
     """Reduce a PR's check list to one state.
 
-    A re-run leaves the older run in the list under the same name, so only the
-    most recently started run of each name counts. Renovate's own stability-days
-    status is informational and is left out.
+    A re-run leaves the older run in the list under the same workflow and job
+    name, so only the most recently started run of each counts. Two workflows
+    may each have a job with the same name; those are separate checks.
+    Renovate's own stability-days status is informational and is left out.
     """
-    latest: dict[str, dict] = {}
+    latest: dict[tuple[str, str], dict] = {}
     for check in rollup:
         name = _check_name(check)
         if name == STABILITY_CHECK:
             continue
-        seen = latest.get(name)
+        key = (check.get("workflowName") or "", name)
+        seen = latest.get(key)
         if seen is None or (check.get("startedAt") or "") >= (seen.get("startedAt") or ""):
-            latest[name] = check
+            latest[key] = check
     if not latest:
         return {"state": "none", "failed": []}
-    results = {name: _check_result(check) for name, check in latest.items()}
-    failed = sorted(name for name, result in results.items() if result in FAILING)
+    results = {key: _check_result(check) for key, check in latest.items()}
+    failed = sorted({name for (_, name), result in results.items() if result in FAILING})
     if failed:
         return {"state": "fail", "failed": failed}
     if all(result in PASSING for result in results.values()):
@@ -83,16 +87,25 @@ def summarize_checks(rollup: list[dict]) -> dict:
 
 
 def parse_dashboard(body: str) -> dict:
-    """Pull the actionable items out of a Dependency Dashboard issue body."""
-    found: dict[str, list[str]] = {key: [] for key in DASHBOARD_SECTIONS.values()}
-    section = None
+    """Pull the actionable items out of a Dependency Dashboard issue body.
+
+    `edited_prs` holds the numbers of PRs whose branch someone other than
+    Renovate pushed to. Renovate no longer rebases or closes those.
+    """
+    found: dict[str, list] = {key: [] for key in DASHBOARD_SECTIONS.values()}
+    found["edited_prs"] = []
+    heading = ""
     for line in body.splitlines():
         if line.startswith("## "):
-            section = DASHBOARD_SECTIONS.get(line[3:].strip().lower())
+            heading = line[3:].strip().lower()
             continue
+        section = DASHBOARD_SECTIONS.get(heading)
         item = DASHBOARD_ITEM.match(line)
         if section and item:
             found[section].append(item.group(2).strip())
+        edited = EDITED_ITEM.match(line)
+        if heading == EDITED_SECTION and edited:
+            found["edited_prs"].append(int(edited.group(1)))
     return found
 
 
@@ -105,7 +118,7 @@ def _runs_on_push_to(push, default_branch: str) -> bool:
         return "tags" not in push
     if isinstance(branches, str):
         branches = [branches]
-    return any(fnmatch.fnmatch(default_branch, pattern) for pattern in branches)
+    return any(fnmatch.fnmatch(default_branch, str(pattern)) for pattern in branches)
 
 
 def push_only_workflows(workflows: dict[str, str], default_branch: str) -> list[str]:
@@ -127,7 +140,11 @@ def push_only_workflows(workflows: dict[str, str], default_branch: str) -> list[
         if isinstance(triggers, str):
             triggers = {triggers: None}
         elif isinstance(triggers, list):
-            triggers = {trigger: None for trigger in triggers}
+            # A list entry is an event name or a one-key mapping of event to filters.
+            merged: dict = {}
+            for trigger in triggers:
+                merged.update(trigger if isinstance(trigger, dict) else {trigger: None})
+            triggers = merged
         if not isinstance(triggers, dict) or "push" not in triggers:
             continue
         if "pull_request" in triggers or "pull_request_target" in triggers:
@@ -270,6 +287,9 @@ def _default_ci(runs: list[dict]) -> str:
 
 
 def build_repo_report(repo: str, default_branch: str, raw: dict, checkout: Path | None) -> dict:
+    dashboards = [issue for issue in raw["issues"] if DASHBOARD_TITLE in issue["title"]]
+    config_errors = [issue["title"] for issue in raw["issues"] if DASHBOARD_TITLE not in issue["title"]]
+    items = parse_dashboard(dashboards[0].get("body") or "") if dashboards else parse_dashboard("")
     prs = [{
         "number": pr["number"],
         "title": pr["title"],
@@ -277,11 +297,9 @@ def build_repo_report(repo: str, default_branch: str, raw: dict, checkout: Path 
         "files": [changed["path"] for changed in pr.get("files") or []],
         "mergeable": pr.get("mergeable"),
         "up_to_date": pr.get("behind_by") == 0,
+        "edited": pr["number"] in items["edited_prs"],
         "checks": summarize_checks(pr.get("statusCheckRollup") or []),
     } for pr in raw["prs"]]
-    dashboards = [issue for issue in raw["issues"] if DASHBOARD_TITLE in issue["title"]]
-    config_errors = [issue["title"] for issue in raw["issues"] if DASHBOARD_TITLE not in issue["title"]]
-    items = parse_dashboard(dashboards[0].get("body") or "") if dashboards else parse_dashboard("")
     quiet = not prs and not dashboards and not config_errors
     return {
         "repo": repo,
@@ -298,7 +316,7 @@ def build_repo_report(repo: str, default_branch: str, raw: dict, checkout: Path 
 
 
 def sweep(repos: list[str] | None, search_dir: Path) -> list[dict]:
-    """One report per repo. A repo gh cannot read yields an error row and the sweep goes on."""
+    """One report per repo. A repo that cannot be read or parsed yields an error row and the sweep goes on."""
     checkouts = find_checkouts(search_dir)
     targets: list[tuple[str, str | None]] = (
         list(discover_repos()) if repos is None else [(repo, None) for repo in repos])
@@ -308,9 +326,12 @@ def sweep(repos: list[str] | None, search_dir: Path) -> list[dict]:
         try:
             branch = branch or default_branch_of(repo)
             raw = gather_repo(repo, branch)
+            return build_repo_report(repo, branch, raw, checkouts.get(repo.lower()))
         except GhError as error:
             return {"repo": repo, "error": str(error)}
-        return build_repo_report(repo, branch, raw, checkouts.get(repo.lower()))
+        except Exception as error:
+            # An unexpected shape in one repo's data must not cost the other repos their rows.
+            return {"repo": repo, "error": f"{type(error).__name__}: {error}"}
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         return list(pool.map(report, targets))
@@ -328,8 +349,10 @@ def render_table(reports: list[dict]) -> str:
             checks = pr["checks"]["state"]
             if pr["checks"]["failed"]:
                 checks += f" ({', '.join(pr['checks']['failed'])})"
-            stale = "" if pr["up_to_date"] else "  [behind default branch]"
-            lines.append(f"  #{pr['number']:<4} {pr['kind']:<10} {checks:<24} {pr['title']}{stale}")
+            flags = "" if pr["up_to_date"] else "  [behind default branch]"
+            if pr["edited"]:
+                flags += "  [edited; Renovate will not update it]"
+            lines.append(f"  #{pr['number']:<4} {pr['kind']:<10} {checks:<24} {pr['title']}{flags}")
         if not report["prs"]:
             lines.append("  no open Renovate PRs")
         for label, key in (("pending approval", "pending_approval"), ("awaiting schedule", "awaiting_schedule")):
