@@ -25,6 +25,7 @@ The skill will:
 - **Homebrew** -- Formula (CLI) or Cask (macOS app) with tap setup script
 - **Bump/retag** -- Version bumping with Claude-generated release notes and annotated tags
 - **Pre-commit hooks** -- `just install-hooks` to run `just check` before each commit
+- **Renovate** -- a config that keeps dependencies and GitHub Actions versions current
 
 ## Language Support
 

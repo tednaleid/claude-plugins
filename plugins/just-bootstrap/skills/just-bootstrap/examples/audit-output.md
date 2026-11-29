@@ -26,6 +26,7 @@ GitHub:        tednaleid/veer
 [~] Bump recipe        -- PARTIAL (creates lightweight tags, no Claude release notes, prints push instructions instead of pushing)
 [~] Retag recipe       -- PARTIAL (uses git tag -f, does not preserve tag annotations)
 [ ] Pre-commit hook    -- MISSING (no install-hooks recipe)
+[ ] Renovate           -- MISSING (no config; action versions are updated by hand)
 [x] CLAUDE.md          -- present (has build/test section)
 ```
 

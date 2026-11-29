@@ -104,6 +104,18 @@ so every repo created after that date starts unwatched. Classify as **missing**
 on a 404, **present** when `.subscribed` is true. If `.ignored` is true, leave
 it alone and classify as present, since that is a deliberate opt-out.
 
+**Renovate**: Is something keeping the dependencies and the GitHub Actions
+versions current? Look for a Renovate config (`renovate.json`,
+`renovate.json5`, `.github/renovate.json`, `.renovaterc`), then for the
+Dependency Dashboard issue that shows the hosted app is acting on the repo:
+`gh issue list -R <owner>/<repo> --state all --search "Dependency Dashboard in:title" --json number,title`.
+Classify as **missing** with no config, **partial** with a config and no
+dashboard issue (the app is not installed for the repo, or is in Silent
+mode), **present** with both. A repo that has `.github/dependabot.yml`
+already has an update bot: classify it as present and name Dependabot, since
+two bots open duplicate PRs. Renovate needs a CI workflow that runs on pull
+requests, because nothing else tests what it proposes.
+
 **Bump recipe**: Does a bump recipe exist in the justfile? Does it create
 annotated tags (not lightweight)? Does it generate release notes via
 `claude -p` (with fallback)?
@@ -146,6 +158,7 @@ with `multiSelect: true` to let the user pick what to set up or upgrade.
 [~] Bump recipe       -- PARTIAL (uses lightweight tags, no Claude release notes)
 [~] Retag recipe      -- PARTIAL (does not preserve tag annotations)
 [ ] Pre-commit hook   -- MISSING
+[~] Renovate          -- PARTIAL (renovate.json present, no Dependency Dashboard issue)
 [x] CLAUDE.md         -- present (has CI/testing section)
 ```
 
@@ -165,6 +178,7 @@ For each selected item, read the corresponding reference file from
 5. **Apple signing** (read `references/apple-signing.md`) -- macOS apps only
 6. **Bump + retag** (read `references/bump.md`) -- creates tags that trigger release
 7. **Pre-commit hook** (read `references/pre-commit.md`) -- runs `just check`
+8. **Renovate** (read `references/renovate.md`) -- its PRs are tested by the CI workflow
 
 ### Generation Rules
 
@@ -268,6 +282,9 @@ After generation, verify the changes work:
    CI workflow runs successfully."
 3. If homebrew was set up, remind the user to run the setup script and
    configure the HOMEBREW_TAP_TOKEN secret before the first release.
+4. If Renovate was set up, remind the user that the config does nothing
+   until it is pushed and the hosted app is allowed to act on the repo, and
+   give them the portal link from `references/renovate.md`.
 
 ## Step 6: Suggest Optional Enhancements
 
@@ -281,9 +298,6 @@ as things the user might want to add later:
   size is a goal. Adds a CI job that fails if the binary exceeds a threshold.
 - **Benchmark CI runs** -- useful for projects with benchmark suites (cargo
   bench, zig build bench). Runs benchmarks on release tags and archives results.
-- **Dependency update bots** -- useful for projects with submodules or
-  lockfiles. Creates a workflow that checks for updates on a schedule and
-  opens a PR.
 
 Only suggest enhancements that are relevant. A TypeScript web app doesn't
 need binary size checks. A Zig CLI without benchmarks doesn't need benchmark
@@ -304,6 +318,7 @@ placeholders.
 - `references/apple-signing.md` -- Apple code signing keychain probe, seed script, push script (macOS apps)
 - `references/bump.md` -- Bump and retag Justfile recipe templates
 - `references/pre-commit.md` -- install-hooks recipe
+- `references/renovate.md` -- Renovate audit, config adjustments per language, action pinning
 
 ### Examples
 
