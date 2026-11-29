@@ -230,14 +230,50 @@ apple_id=$(security find-generic-password -s "$SERVICE" -a APPLE_ID -w 2>/dev/nu
 asp=$(security find-generic-password -s "$SERVICE" -a APPLE_APP_SPECIFIC_PASSWORD -w 2>/dev/null) \
     || { echo "APPLE_APP_SPECIFIC_PASSWORD not in keychain. Run ./scripts/seed-apple-keychain.sh first" >&2; exit 1; }
 
-# -- Derive team ID from cert --
+# -- Find the Developer ID identity, and derive the team ID from it --
 
-team_line=$(security find-identity -v -p codesigning 2>/dev/null \
-    | grep "Developer ID Application" | head -1)
-[[ -z "$team_line" ]] && { echo "No Developer ID Application identity in keychain" >&2; exit 1; }
-team_id=$(echo "$team_line" | sed -E 's/.*\(([A-Z0-9]{10})\).*/\1/')
+LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 
+identity_line=$(security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null \
+    | grep "Developer ID Application" | head -1 || true)
+[[ -z "$identity_line" ]] && { echo "No Developer ID Application identity in the login keychain" >&2; exit 1; }
+identity_hash=$(echo "$identity_line" | awk '{print $2}')
+team_id=$(echo "$identity_line" | sed -E 's/.*\(([A-Z0-9]{10})\).*/\1/')
+
+echo "Using identity: $(echo "$identity_line" | sed -E 's/^[^"]*"([^"]*)".*/\1/')"
 echo "Using team ID: $team_id"
+
+# The SHA-1 hashes of the identities in keychain $1, one per line.
+identity_hashes() {
+    security find-identity "$1" | grep -oE '[0-9A-F]{40}' | sort -u
+}
+
+# Writes a p12 that holds only the identity with hash $2 from keychain $1 to file $3, with password $4.
+# `security export` cannot choose one identity, so every identity goes into a scratch keychain,
+# the others are deleted from the scratch keychain, and the one that is left is exported.
+# The scratch keychain is at $scratch_keychain, which the caller removes.
+export_one_identity() {
+    local source="$1" hash="$2" out="$3" pass="$4"
+    local scratch_pass other
+    scratch_pass=$(openssl rand -hex 16)
+
+    security create-keychain -p "$scratch_pass" "$scratch_keychain"
+    security unlock-keychain -p "$scratch_pass" "$scratch_keychain"
+
+    security export -k "$source" -t identities -f pkcs12 -P "$pass" -o "$out"
+    security import "$out" -k "$scratch_keychain" -f pkcs12 -P "$pass" -A >/dev/null
+    rm -f "$out"
+
+    for other in $(identity_hashes "$scratch_keychain"); do
+        [[ "$other" == "$hash" ]] || security delete-identity -Z "$other" "$scratch_keychain" >/dev/null
+    done
+    if [[ "$(identity_hashes "$scratch_keychain")" != "$hash" ]]; then
+        echo "The scratch keychain does not hold exactly the identity $hash; nothing exported" >&2
+        return 1
+    fi
+
+    security export -k "$scratch_keychain" -t identities -f pkcs12 -P "$pass" -o "$out"
+}
 
 # -- Export cert if needed --
 
@@ -248,17 +284,14 @@ done
 
 if [[ "$need_cert" == 1 ]]; then
     export_pass=$(openssl rand -base64 32)
-    tmp_p12=$(mktemp -t apple-cert-XXXXXX).p12
-    trap 'rm -f "$tmp_p12"' EXIT
+    scratch_dir=$(mktemp -d -t apple-cert)
+    scratch_keychain="$scratch_dir/export.keychain-db"
+    tmp_p12="$scratch_dir/identity.p12"
+    trap 'security delete-keychain "$scratch_keychain" 2>/dev/null || true; rm -f "$tmp_p12"; rmdir "$scratch_dir" 2>/dev/null || true' EXIT
 
     echo "Exporting Developer ID Application identity to temporary p12..."
-    echo "(You may see a keychain access prompt -- click 'Always Allow'.)"
-    security export \
-        -k "$HOME/Library/Keychains/login.keychain-db" \
-        -t identities \
-        -f pkcs12 \
-        -P "$export_pass" \
-        -o "$tmp_p12"
+    echo "(You may see a keychain access prompt for each identity in the login keychain -- click 'Always Allow'.)"
+    export_one_identity "$LOGIN_KEYCHAIN" "$identity_hash" "$tmp_p12" "$export_pass"
     cert_b64=$(base64 < "$tmp_p12")
 fi
 
@@ -299,9 +332,10 @@ there (`APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`). Everything else is
 derived or generated fresh on each push.
 
 The Developer ID Application certificate itself lives in the login
-keychain's "My Certificates" section. It is never duplicated -- the push
-script exports it to a temp file, base64-encodes it, pushes it, then
-deletes the temp file.
+keychain's "My Certificates" section. No copy of it outlasts the push
+script, which exports it to a temp file by way of a scratch keychain,
+base64-encodes it, pushes it, then deletes the temp file and the scratch
+keychain. Only that identity goes into the secret.
 
 ---
 
@@ -325,17 +359,23 @@ deletes the temp file.
 
 ## Known Quirks
 
-**`security export -t identities` bundles all identities.** If you have
-multiple Developer ID certificates in your login keychain (expired ones,
-certs for different teams), they all get included in the p12. This is
-harmless -- the release workflow's `codesign --sign "Developer ID Application"`
-selects the right cert by CN prefix at sign time. The only effect is a
-slightly larger APPLE_CERTIFICATE secret (maybe 6 KB vs 2 KB).
+**`security export -t identities` exports every identity, so the script
+filters.** The command has no way to name one identity, and a login keychain
+can hold others: development certificates, VPN or Wi-Fi client certificates,
+S/MIME keys. None of those private keys belong in a GitHub secret. The push
+script exports them all to a temp p12, imports that into a scratch keychain,
+deletes every identity except the Developer ID Application one from the
+scratch keychain, checks that exactly that one is left, and exports again.
+The scratch keychain is never added to the keychain search list, and the
+deletes name it by path, so the login keychain is only read. If the login
+keychain holds more than one valid Developer ID Application identity, the
+script takes the first that `security find-identity` lists.
 
 **First export triggers a keychain prompt.** The first time `security export`
 touches a private key, macOS shows an access dialog. Click "Always Allow"
-to authorize future exports without prompting. This is per-identity, so
-if you import a new cert you'll see the prompt once more.
+to authorize future exports without prompting. This is per-identity, and the
+first export reads every identity in the login keychain, so expect one prompt
+for each, and one more whenever you import a new cert.
 
 **`security add-generic-password -U` updates in place.** The `-U` flag
 means "update if exists, create if not." This makes both the seed script
